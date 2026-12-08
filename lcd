@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Manage the LCD tools: each tools/<name>/ holds <name>.ino and optionally host.py.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fqbn=arduino:esp32:nano_nora
+
+usage() {
+  cat <<'USAGE'
+Usage: ./lcd list
+       ./lcd build|upload <tool>
+       ./lcd run <tool> [args]     run the PC program in this terminal
+       ./lcd enable|disable <tool> start the PC program at boot, or stop doing so
+       ./lcd status <tool>         show the boot service and its log
+USAGE
+  exit 1
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  list)
+    for dir in "$root"/tools/*/; do
+      name="$(basename "$dir")"
+      [[ -f "$dir/host.py" ]] && echo "$name (has PC program: ./lcd run $name)" || echo "$name"
+    done
+    exit ;;
+  build|upload|run|enable|disable|status) ;;
+  *) usage ;;
+esac
+
+[[ $# -ge 2 ]] || usage
+tool="$2"
+dir="$root/tools/$tool"
+[[ "$tool" != */* && -f "$dir/$tool.ino" ]] || { echo "Unknown tool: $tool (try ./lcd list)" >&2; exit 1; }
+
+unit="lcd-$tool.service"
+unit_file="/etc/systemd/system/$unit"
+old_unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
+
+# Pick a Python that can import pyserial without the login environment.
+python_for_service() {
+  local candidate
+  for candidate in /usr/bin/python3 "$(command -v python3)"; do
+    [[ -x "$candidate" ]] && "$candidate" -c 'import serial' 2>/dev/null && { echo "$candidate"; return; }
+  done
+  return 1
+}
+
+# Remove the per-login service used by earlier versions.
+remove_old_unit() {
+  [[ -f "$old_unit" ]] || return 0
+  systemctl --user disable --now "$unit" 2>/dev/null || true
+  rm -f "$old_unit"
+  systemctl --user daemon-reload 2>/dev/null || true
+}
+
+case "$cmd" in
+  enable)
+    [[ -f "$dir/host.py" ]] || { echo "$tool has no PC program" >&2; exit 1; }
+    python="$(python_for_service)" || { echo "pyserial is missing: see INSTALL.md" >&2; exit 1; }
+    user="$(id -un)"
+    tmp="$(mktemp)"
+    trap 'rm -f "$tmp"' EXIT
+    cat > "$tmp" <<UNIT
+[Unit]
+Description=LCD tool: $tool
+StartLimitIntervalSec=0
+
+[Service]
+User=$user
+ExecStart="$python" "$dir/host.py"
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    echo "Installing $unit_file (starts at boot, runs as $user); sudo may ask for your password."
+    sudo install -m 644 "$tmp" "$unit_file"
+    sudo systemctl daemon-reload
+    sudo systemctl enable "$unit"
+    remove_old_unit
+    sudo systemctl restart "$unit"
+    echo "$tool is running and will start at boot" ;;
+  disable)
+    remove_old_unit
+    if [[ -f "$unit_file" ]]; then
+      sudo systemctl disable --now "$unit" || true
+      sudo rm -f "$unit_file"
+      sudo systemctl daemon-reload
+    fi
+    echo "$tool will no longer start at boot" ;;
+  status)
+    systemctl --no-pager status "$unit" || true ;;
+  build) arduino-cli compile -b "$fqbn" "$dir" ;;
+  upload)
+    arduino-cli compile -b "$fqbn" "$dir"
+    port="$(arduino-cli board list | awk -v f="$fqbn" '$1 ~ /^\/dev\// && index($0, f) {print $1; exit}')"
+    [[ -n "$port" ]] || { echo "Nano ESP32 not found" >&2; exit 1; }
+    arduino-cli upload -b "$fqbn" -p "$port" "$dir" ;;
+  run)
+    [[ -f "$dir/host.py" ]] || { echo "$tool has no PC program" >&2; exit 1; }
+    exec python3 "$dir/host.py" "${@:3}" ;;
+esac

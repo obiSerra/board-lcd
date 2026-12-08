@@ -1,0 +1,3 @@
+# Arduino Nano ESP32: DFU upload and serial access for plugdev and the logged-in user
+SUBSYSTEM=="usb", ATTR{idVendor}=="2341", ATTR{idProduct}=="0070", MODE="0660", GROUP="plugdev", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2341", ATTRS{idProduct}=="0070", MODE="0660", GROUP="plugdev", TAG+="uaccess"
