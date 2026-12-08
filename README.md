@@ -27,20 +27,21 @@ logic, so no level shifter is needed. SCL/SDA are SPI signals here, not I2C.
 | DC          | D9         | D21    |
 | RST         | D8         | D22    |
 
-Optional HW-504 joystick (ignore its "+5V" label; the sketch powers it from a pin at 3.3 V):
+Optional HW-504 joystick, Nano ESP32 only (ignore its "+5V" label; the sketch
+powers it from D3 at 3.3 V):
 
-| Joystick | Nano ESP32 | DevKit |
-|----------|------------|--------|
-| GND      | GND        | GND    |
-| +5V      | D3         | D33    |
-| VRx      | A0         | D34    |
-| VRy      | A1         | D35    |
-| SW       | D2         | D32    |
+| Joystick | Nano ESP32 |
+|----------|------------|
+| GND      | GND        |
+| +5V      | D3         |
+| VRx      | A0         |
+| VRy      | A1         |
+| SW       | D2         |
 
 Don't touch the stick while the board starts: its centre is calibrated then.
 
 On the DevKit, leave D0, D2, D12 and D15 free (they set how the board starts),
-and RX0/TX0 (USB serial). D34-D39 (and VP/VN) are inputs without pull-ups.
+and RX0/TX0 (USB serial).
 
 ## Tools
 
@@ -48,14 +49,14 @@ and RX0/TX0 (USB serial). D34-D39 (and VP/VN) are inputs without pull-ups.
 |--------------|------------------------------------------------|
 | `hello`      | Minimal "Hello!" test                          |
 | `diag`       | Slow-SPI colour cycle for checking wiring      |
-| `joystick_test` | Shows stick position and button              |
+| `joystick_test` | Shows stick position and button (Nano only)  |
 | `pc_monitor` | CPU, GPU and RAM of this PC, sent over USB     |
 
     ./lcd list
     ./lcd build <tool> [nano|devkit]    # no board connected or named: builds for both
     ./lcd upload <tool> [nano|devkit]   # board defaults to the connected one
     ./lcd run <tool>      # PC-side program, if the tool has one
-    ./lcd enable <tool>   # start its PC program at boot (undo: disable)
+    ./lcd enable <tool> [args]   # start its PC program at boot (undo: disable)
     ./lcd status <tool>   # service state and log
 
 To add a tool, create `tools/<name>/<name>.ino`, plus `host.py` if it needs a PC program.
@@ -63,7 +64,20 @@ Include `<LcdBoard.h>` for the pins. For an off-screen frame, use `BandCanvas` f
 [BandCanvas.h](libraries/LcdBoard/src/BandCanvas.h): the DevKit has no PSRAM, so it
 draws the frame in two bands, calling your drawing function once per band.
 
-### pc_monitor controls
+### pc_monitor layout
+
+While the PC program runs (`./lcd run pc_monitor`, or enabled at boot), open
+<http://localhost:8080> to choose the page, values or graph, and how often the
+screen refreshes. The page previews the screen with live stats. To use another port,
+pass `--web-port`; to reach the page from other devices on your network, pass
+`--web-host 0.0.0.0` (anyone on the network can then change the layout), e.g.
+`./lcd enable pc_monitor --web-host 0.0.0.0`, and allow the port through the firewall:
+`sudo ufw allow from 192.168.0.0/16 to any port 8080 proto tcp`.
+
+The layout resets to the overview when the PC program restarts.
+
+On the Nano ESP32, the joystick changes the layout too (the web page doesn't see
+those changes):
 
 - Left/right: page (overview, CPU, GPU, RAM)
 - Up/down: refresh the display faster/slower (every 1, 2 or 5 s)

@@ -14,7 +14,8 @@ Usage: ./lcd list
                                    board defaults to the connected one; build
                                    with none connected builds for both
        ./lcd run <tool> [args]     run the PC program in this terminal
-       ./lcd enable|disable <tool> start the PC program at boot, or stop doing so
+       ./lcd enable <tool> [args]  start the PC program at boot, with these args
+       ./lcd disable <tool>        stop starting it at boot
        ./lcd status <tool>         show the boot service and its log
 USAGE
   exit 1
@@ -81,6 +82,11 @@ case "$cmd" in
   enable)
     [[ -f "$dir/host.py" ]] || { echo "$tool has no PC program" >&2; exit 1; }
     python="$(python_for_service)" || { echo "pyserial is missing: see INSTALL.md" >&2; exit 1; }
+    exec_args=""
+    for arg in "${@:3}"; do  # systemd quoting: keep it to plain characters
+      [[ "$arg" =~ ^[A-Za-z0-9._:/=,+-]+$ ]] || { echo "Unsupported argument: $arg" >&2; exit 1; }
+      exec_args+=" \"$arg\""
+    done
     user="$(id -un)"
     tmp="$(mktemp)"
     trap 'rm -f "$tmp"' EXIT
@@ -91,7 +97,7 @@ StartLimitIntervalSec=0
 
 [Service]
 User=$user
-ExecStart="$python" "$dir/host.py"
+ExecStart="$python" "$dir/host.py"$exec_args
 Restart=always
 RestartSec=10
 NoNewPrivileges=yes
@@ -108,7 +114,7 @@ UNIT
     sudo systemctl enable "$unit"
     remove_old_unit
     sudo systemctl restart "$unit"
-    echo "$tool is running and will start at boot" ;;
+    echo "$tool is running and will start at boot${exec_args:+ with:$exec_args}" ;;
   disable)
     remove_old_unit
     if [[ -f "$unit_file" ]]; then

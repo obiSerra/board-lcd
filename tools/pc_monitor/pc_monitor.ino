@@ -1,6 +1,8 @@
 // PC monitor: shows CPU, GPU and RAM usage sent over USB serial by host.py.
 // Protocol, one line per update, -1 = unavailable:
 //   S,<cpu %>,<cpu C>,<gpu %>,<gpu C>,<ram used MB>,<ram total MB>
+// and, from host.py's web page, a layout change:
+//   C,<page 0-3: overview cpu gpu ram>,<graph 0/1>,<refresh 0-2: every 1, 2, 5 s>
 // Joystick (optional, Nano ESP32 only; leave it alone during startup):
 //   left/right = page, up/down = display refresh, press = graph, long press = overview
 // Don't print to Serial here: USB writes block forever if the PC never reads them.
@@ -200,6 +202,15 @@ void drawWaiting() {
 
 void handleLine() {
   int v[6], used = 0;
+  if (sscanf(line, "C,%d,%d,%d%n", &v[0], &v[1], &v[2], &used) == 3 && line[used] == '\0') {
+    if (v[0] < 0 || v[0] >= PAGE_COUNT || v[1] < 0 || v[1] > 1 || v[2] < 0 || v[2] > 2) return;
+    if (v[2] != refreshIndex) overlayUntil = millis() + 1500;
+    page = v[0];
+    graphView = v[1];
+    refreshIndex = v[2];
+    if (haveData && !waitingShown) drawStats();
+    return;
+  }
   if (sscanf(line, "S,%d,%d,%d,%d,%d,%d%n", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &used) != 6) return;
   if (line[used] != '\0') return;
   cpu = v[0]; cpuTemp = v[1]; gpu = v[2]; gpuTemp = v[3]; ramUsed = v[4]; ramTotal = v[5];

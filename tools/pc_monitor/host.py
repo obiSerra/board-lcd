@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Send PC stats to the pc_monitor sketch over USB serial."""
+"""Send PC stats to the pc_monitor sketch over USB serial.
+
+Also serves a web page on this PC for choosing the screen's layout.
+"""
 
 import argparse
+import json
 import subprocess
 import sys
 import termios
+import threading
 import time
 from collections.abc import Iterator
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import serial
@@ -18,6 +25,70 @@ BOARDS = {
 }
 CPU_SENSORS = {"coretemp", "k10temp"}  # Intel, AMD
 RETRY_SECONDS = 3
+PAGE_FILE = Path(__file__).with_name("index.html")
+
+# Layout choices, in the order the sketch numbers them.
+PAGES = ("overview", "cpu", "gpu", "ram")
+VIEWS = ("values", "graph")
+REFRESH_SECONDS = (1, 2, 5)
+CHOICES = {"page": PAGES, "view": VIEWS, "refresh": REFRESH_SECONDS}
+
+
+class State:
+    """Layout and latest stats, shared between the serial loop and the web server."""
+
+    def __init__(self) -> None:
+        """Start with the sketch's own defaults."""
+        self.lock = threading.Lock()
+        self.changed = threading.Event()  # wakes the serial loop
+        self.layout = {"page": "overview", "view": "values", "refresh": 1}
+        self.version = 0
+        self.port: str | None = None
+        self.stats: dict[str, int] = {}
+
+    def update_layout(self, changes: dict[str, object]) -> None:
+        """Apply a layout change from the web page.
+
+        Args:
+            changes: Some of "page", "view" and "refresh", with allowed values.
+
+        Raises:
+            ValueError: If a key or value is not allowed.
+        """
+        for key, value in changes.items():
+            allowed = CHOICES.get(key, ())
+            if value not in allowed or type(value) is not type(
+                allowed[0]
+            ):  # no True for 1
+                raise ValueError(f"{key}={value!r} is not allowed")
+        with self.lock:
+            self.layout.update(changes)
+            self.version += 1
+        self.changed.set()
+
+    def control_line(self) -> tuple[int, str]:
+        """Encode the layout for the sketch.
+
+        Returns:
+            The layout version and its newline-terminated "C" line.
+        """
+        with self.lock:
+            numbers = (CHOICES[key].index(self.layout[key]) for key in CHOICES)
+            return self.version, f"C,{','.join(map(str, numbers))}\n"
+
+    def snapshot(self) -> dict[str, object]:
+        """Describe everything the web page shows.
+
+        Returns:
+            A JSON-ready dict.
+        """
+        with self.lock:
+            return {
+                "layout": dict(self.layout),
+                "choices": CHOICES,
+                "connected": self.port,
+                "stats": dict(self.stats),
+            }
 
 
 def cpu_times() -> tuple[int, int]:
@@ -141,8 +212,50 @@ def is_devkit(device: str) -> bool:
     )
 
 
+class Sampler:
+    """Measures CPU load between calls, plus the other stats."""
+
+    def __init__(self) -> None:
+        """Start measuring CPU load from now."""
+        self.idle, self.total = cpu_times()
+
+    def read(self) -> dict[str, int]:
+        """Take a sample.
+
+        Returns:
+            The stats, with -1 for any that are unavailable.
+        """
+        idle, total = cpu_times()
+        elapsed = total - self.total
+        busy = elapsed - (idle - self.idle)
+        load = max(0, min(100, round(100 * busy / elapsed))) if elapsed else 0
+        self.idle, self.total = idle, total
+        gpu, gpu_temp = gpu_stats()
+        ram_used, ram_total = ram_mb()
+        return {
+            "cpu": load,
+            "cpu_temp": cpu_temp(),
+            "gpu": gpu,
+            "gpu_temp": gpu_temp,
+            "ram_used": ram_used,
+            "ram_total": ram_total,
+        }
+
+
+def stats_line(stats: dict[str, int]) -> str:
+    """Encode stats for the sketch.
+
+    Args:
+        stats: As returned by Sampler.read.
+
+    Returns:
+        The newline-terminated "S" line.
+    """
+    return f"S,{','.join(map(str, stats.values()))}\n"
+
+
 def samples(interval: float) -> Iterator[str]:
-    """Yield one protocol line per interval.
+    """Yield one stats line per interval.
 
     Args:
         interval: Seconds between samples.
@@ -150,24 +263,47 @@ def samples(interval: float) -> Iterator[str]:
     Yields:
         A newline-terminated stats line.
     """
-    idle, total = cpu_times()
+    sampler = Sampler()
     while True:
         time.sleep(interval)
-        new_idle, new_total = cpu_times()
-        elapsed = new_total - total
-        busy = elapsed - (new_idle - idle)
-        load = max(0, min(100, round(100 * busy / elapsed))) if elapsed else 0
-        idle, total = new_idle, new_total
-        values = (load, cpu_temp(), *gpu_stats(), *ram_mb())
-        yield f"S,{','.join(map(str, values))}\n"
+        yield stats_line(sampler.read())
 
 
-def serve(port: str | None, interval: float) -> None:
+def stream(link: serial.Serial, interval: float, state: State) -> None:
+    """Send the layout whenever it changes, and stats once per interval.
+
+    Args:
+        link: The open port.
+        interval: Seconds between samples.
+        state: Shared layout and stats.
+    """
+    sampler = Sampler()
+    sent_version = -1  # always send the layout first: the board may have restarted
+    next_sample = time.monotonic() + interval
+    while True:
+        version, control = state.control_line()
+        if version != sent_version:
+            link.write(control.encode("ascii"))
+            sent_version = version
+        remaining = next_sample - time.monotonic()
+        if remaining > 0:
+            state.changed.wait(remaining)
+            state.changed.clear()
+            continue
+        stats = sampler.read()
+        link.write(stats_line(stats).encode("ascii"))
+        with state.lock:
+            state.stats = stats
+        next_sample = max(next_sample + interval, time.monotonic())
+
+
+def serve(port: str | None, interval: float, state: State) -> None:
     """Send stats forever, waiting quietly whenever the board is absent.
 
     Args:
         port: Device path, or None to auto-detect.
         interval: Seconds between samples.
+        state: Shared layout and stats.
     """
     last_error = ""
     while True:
@@ -175,13 +311,118 @@ def serve(port: str | None, interval: float) -> None:
             with connect(port) as link:
                 print(f"Connected to {link.port}", flush=True)
                 last_error = ""
-                for message in samples(interval):
-                    link.write(message.encode("ascii"))
+                with state.lock:
+                    state.port = link.port
+                stream(link, interval, state)
         except (OSError, termios.error) as error:  # includes SerialException
             if str(error) != last_error:  # log each problem once
                 last_error = str(error)
                 print(f"{error}; waiting", file=sys.stderr, flush=True)
+        with state.lock:
+            state.port = None
+            state.stats = {}
         time.sleep(RETRY_SECONDS)
+
+
+def make_handler(state: State) -> type[BaseHTTPRequestHandler]:
+    """Build the web page's request handler.
+
+    Args:
+        state: Shared layout and stats.
+
+    Returns:
+        A handler class for ThreadingHTTPServer.
+    """
+
+    class Handler(BaseHTTPRequestHandler):
+        """Serves the page, GET /api/state and POST /api/layout."""
+
+        def do_GET(self) -> None:
+            """Send the page or the current state."""
+            if self.path == "/":
+                self.reply(HTTPStatus.OK, PAGE_FILE.read_bytes(), "text/html")
+            elif self.path == "/api/state":
+                self.reply_json(HTTPStatus.OK, state.snapshot())
+            else:
+                self.reply_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            """Change the layout.
+
+            Only JSON bodies are accepted, so other websites can't post here
+            without a CORS preflight, which this server never approves.
+            """
+            if self.path != "/api/layout":
+                self.reply_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                return
+            if self.headers.get_content_type() != "application/json":
+                self.reply_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "send JSON"}
+                )
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                changes = json.loads(self.rfile.read(min(length, 4096)))
+                if not isinstance(changes, dict):
+                    raise TypeError("expected a JSON object")
+                state.update_layout(changes)
+            except (ValueError, TypeError) as error:  # includes JSONDecodeError
+                self.reply_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
+            self.reply_json(HTTPStatus.OK, state.snapshot())
+
+        def reply_json(self, status: HTTPStatus, body: dict[str, object]) -> None:
+            """Send a JSON response.
+
+            Args:
+                status: HTTP status.
+                body: JSON-ready dict.
+            """
+            self.reply(status, json.dumps(body).encode(), "application/json")
+
+        def reply(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+            """Send a response.
+
+            Args:
+                status: HTTP status.
+                body: Response bytes.
+                content_type: MIME type.
+            """
+            self.send_response(status)
+            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep the page's polling out of the log."""
+
+    return Handler
+
+
+def start_web(host: str, port: int, state: State) -> None:
+    """Serve the layout page in a background thread.
+
+    If the port is taken, log it and carry on without the page.
+
+    Args:
+        host: Address to listen on.
+        port: TCP port.
+        state: Shared layout and stats.
+    """
+    try:
+        server = ThreadingHTTPServer((host, port), make_handler(state))
+    except OSError as error:
+        print(
+            f"Web page unavailable on {host}:{port}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"Layout page: http://{host}:{port}/", flush=True)
 
 
 def main() -> None:
@@ -190,11 +431,21 @@ def main() -> None:
     parser.add_argument("--port", help="serial port (default: auto-detect)")
     parser.add_argument("--interval", type=float, default=1.0, help="seconds")
     parser.add_argument("--dry-run", action="store_true", help="print, don't send")
+    parser.add_argument(
+        "--web-host",
+        default="127.0.0.1",
+        help="address for the layout page (default: this PC only; 0.0.0.0 for the network)",
+    )
+    parser.add_argument(
+        "--web-port", type=int, default=8080, help="port for the layout page"
+    )
     args = parser.parse_args()
     if args.dry_run:
         for message in samples(args.interval):
             print(message, end="", flush=True)
-    serve(args.port, args.interval)
+    state = State()
+    start_web(args.web_host, args.web_port, state)
+    serve(args.port, args.interval, state)
 
 
 if __name__ == "__main__":

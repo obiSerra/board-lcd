@@ -35,6 +35,7 @@ board between them freely.
 
 ## Good to know
 
+- Choose the screen layout at <http://localhost:8080> while the PC program runs.
 - GPU figures need an NVIDIA card with `nvidia-smi`; otherwise they show `--`.
 - CPU temperature supports Intel (`coretemp`) and AMD (`k10temp`); otherwise `--`.
 - If you move the folder, run `./lcd enable pc_monitor` again from the new place.
