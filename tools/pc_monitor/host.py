@@ -6,6 +6,7 @@ Also serves a web page on this PC for choosing the screen's layout.
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import termios
@@ -26,45 +27,136 @@ BOARDS = {
 CPU_SENSORS = {"coretemp", "k10temp"}  # Intel, AMD
 RETRY_SECONDS = 3
 PAGE_FILE = Path(__file__).with_name("index.html")
+# Where the layout is saved; ./lcd sets LCD_STATE_DIR for both run and the boot service.
+STATE_DIR = Path(
+    os.environ.get("LCD_STATE_DIR", Path.home() / ".local/state/arduino-lcd")
+)
 
 # Layout choices, in the order the sketch numbers them.
-PAGES = ("overview", "cpu", "gpu", "ram")
+PAGES = ("overview", "cpu", "gpu", "ram", "sleep")
 VIEWS = ("values", "graph")
 REFRESH_SECONDS = (1, 2, 5)
-CHOICES = {"page": PAGES, "view": VIEWS, "refresh": REFRESH_SECONDS}
+# Auto-sleep: show the sleep page once CPU, GPU and RAM all stay below this
+# percentage for QUIET_SECONDS; 0 turns it off.
+AUTO_SLEEP_PERCENT = (0, 5, 10, 20, 30)
+QUIET_SECONDS = 60
+CHOICES = {
+    "page": PAGES,
+    "view": VIEWS,
+    "refresh": REFRESH_SECONDS,
+    "auto_sleep": AUTO_SLEEP_PERCENT,
+}
 
 
 class State:
     """Layout and latest stats, shared between the serial loop and the web server."""
 
-    def __init__(self) -> None:
-        """Start with the sketch's own defaults."""
+    def __init__(self, settings_file: Path | None = None) -> None:
+        """Start with the saved layout, or the sketch's own defaults.
+
+        Args:
+            settings_file: JSON file to load the layout from and save it to,
+                or None to neither load nor save.
+        """
+        self.settings_file = settings_file
         self.lock = threading.Lock()
         self.changed = threading.Event()  # wakes the serial loop
-        self.layout = {"page": "overview", "view": "values", "refresh": 1}
+        self.layout = {
+            "page": "overview",
+            "view": "values",
+            "refresh": 1,
+            "auto_sleep": 0,
+        }
         self.version = 0
         self.port: str | None = None
         self.stats: dict[str, int] = {}
+        # When all metrics went below the auto-sleep threshold.
+        self.quiet_since: float | None = None
+        self.auto_asleep = False
+        self.load()
+
+    def load(self) -> None:
+        """Load the saved layout, keeping defaults for anything missing or invalid."""
+        if self.settings_file is None:
+            return
+        try:
+            saved = json.loads(self.settings_file.read_text())
+            items = saved.items()
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, AttributeError) as error:
+            log(f"Ignoring saved settings in {self.settings_file}: {error}")
+            return
+        for key, value in items:
+            try:
+                validate(key, value)
+            except ValueError as error:
+                log(f"Ignoring saved setting: {error}")
+            else:
+                self.layout[key] = value
+
+    def save(self) -> None:
+        """Write the layout to the settings file; call with the lock held."""
+        if self.settings_file is None:
+            return
+        temporary = self.settings_file.with_suffix(".tmp")
+        try:
+            self.settings_file.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(self.layout, indent=2) + "\n")
+            temporary.replace(self.settings_file)  # atomic: never a half-written file
+        except OSError as error:
+            log(f"Couldn't save settings to {self.settings_file}: {error}")
 
     def update_layout(self, changes: dict[str, object]) -> None:
         """Apply a layout change from the web page.
 
         Args:
-            changes: Some of "page", "view" and "refresh", with allowed values.
+            changes: Some of the CHOICES keys, with allowed values.
 
         Raises:
             ValueError: If a key or value is not allowed.
         """
         for key, value in changes.items():
-            allowed = CHOICES.get(key, ())
-            if value not in allowed or type(value) is not type(
-                allowed[0]
-            ):  # no True for 1
-                raise ValueError(f"{key}={value!r} is not allowed")
+            validate(key, value)
         with self.lock:
             self.layout.update(changes)
+            self.save()
+            if "auto_sleep" in changes:  # a new threshold restarts the quiet minute
+                self.quiet_since = None
+                self.auto_asleep = False
             self.version += 1
         self.changed.set()
+
+    def note_stats(self, stats: dict[str, int]) -> None:
+        """Store a sample and update auto-sleep.
+
+        Args:
+            stats: As returned by Sampler.read.
+        """
+        now = time.monotonic()
+        with self.lock:
+            self.stats = stats
+            threshold = self.layout["auto_sleep"]
+            values = [value for value in percentages(stats) if value >= 0]
+            quiet = (
+                threshold > 0 and bool(values) and all(v < threshold for v in values)
+            )
+            if not quiet:
+                self.quiet_since = None
+            elif self.quiet_since is None:
+                self.quiet_since = now
+            asleep = quiet and now - self.quiet_since >= QUIET_SECONDS
+            if asleep != self.auto_asleep:
+                self.auto_asleep = asleep
+                self.version += 1  # the stream loop then sends the new page
+
+    def disconnected(self) -> None:
+        """Forget the board's stats and auto-sleep after it goes away."""
+        with self.lock:
+            self.port = None
+            self.stats = {}
+            self.quiet_since = None
+            self.auto_asleep = False
 
     def control_line(self) -> tuple[int, str]:
         """Encode the layout for the sketch.
@@ -73,7 +165,12 @@ class State:
             The layout version and its newline-terminated "C" line.
         """
         with self.lock:
-            numbers = (CHOICES[key].index(self.layout[key]) for key in CHOICES)
+            page = "sleep" if self.auto_asleep else self.layout["page"]
+            numbers = (
+                PAGES.index(page),
+                VIEWS.index(self.layout["view"]),
+                REFRESH_SECONDS.index(self.layout["refresh"]),
+            )
             return self.version, f"C,{','.join(map(str, numbers))}\n"
 
     def snapshot(self) -> dict[str, object]:
@@ -88,7 +185,49 @@ class State:
                 "choices": CHOICES,
                 "connected": self.port,
                 "stats": dict(self.stats),
+                "auto_asleep": self.auto_asleep,
+                "quiet_seconds": QUIET_SECONDS,
             }
+
+
+def validate(key: str, value: object) -> None:
+    """Check one layout setting.
+
+    Args:
+        key: One of the CHOICES keys.
+        value: Its new value.
+
+    Raises:
+        ValueError: If the key is unknown or the value not one of its choices.
+    """
+    allowed = CHOICES.get(key, ())
+    if value not in allowed or type(value) is not type(allowed[0]):  # no True for 1
+        raise ValueError(f"{key}={value!r} is not allowed")
+
+
+def log(message: str) -> None:
+    """Print a problem to stderr, which the boot service's log keeps.
+
+    Args:
+        message: What went wrong.
+    """
+    print(message, file=sys.stderr, flush=True)
+
+
+def percentages(stats: dict[str, int]) -> tuple[int, int, int]:
+    """Express a sample as usage percentages.
+
+    Args:
+        stats: As returned by Sampler.read.
+
+    Returns:
+        CPU, GPU and RAM usage in percent, -1 for any that is unavailable.
+    """
+    total = stats["ram_total"]
+    ram = (
+        100 * stats["ram_used"] // total if total > 0 and stats["ram_used"] >= 0 else -1
+    )
+    return stats["cpu"], stats["gpu"], ram
 
 
 def cpu_times() -> tuple[int, int]:
@@ -292,8 +431,7 @@ def stream(link: serial.Serial, interval: float, state: State) -> None:
             continue
         stats = sampler.read()
         link.write(stats_line(stats).encode("ascii"))
-        with state.lock:
-            state.stats = stats
+        state.note_stats(stats)
         next_sample = max(next_sample + interval, time.monotonic())
 
 
@@ -318,9 +456,7 @@ def serve(port: str | None, interval: float, state: State) -> None:
             if str(error) != last_error:  # log each problem once
                 last_error = str(error)
                 print(f"{error}; waiting", file=sys.stderr, flush=True)
-        with state.lock:
-            state.port = None
-            state.stats = {}
+        state.disconnected()
         time.sleep(RETRY_SECONDS)
 
 
@@ -439,11 +575,17 @@ def main() -> None:
     parser.add_argument(
         "--web-port", type=int, default=8080, help="port for the layout page"
     )
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=STATE_DIR / "pc_monitor.json",
+        help="file the layout is saved in (default: %(default)s)",
+    )
     args = parser.parse_args()
     if args.dry_run:
         for message in samples(args.interval):
             print(message, end="", flush=True)
-    state = State()
+    state = State(args.settings)
     start_web(args.web_host, args.web_port, state)
     serve(args.port, args.interval, state)
 

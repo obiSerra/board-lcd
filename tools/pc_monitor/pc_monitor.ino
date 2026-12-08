@@ -2,7 +2,8 @@
 // Protocol, one line per update, -1 = unavailable:
 //   S,<cpu %>,<cpu C>,<gpu %>,<gpu C>,<ram used MB>,<ram total MB>
 // and, from host.py's web page, a layout change:
-//   C,<page 0-3: overview cpu gpu ram>,<graph 0/1>,<refresh 0-2: every 1, 2, 5 s>
+//   C,<page 0-4: overview cpu gpu ram sleep>,<graph 0/1>,<refresh 0-2: every 1, 2, 5 s>
+// The sleep page (sleeping eyes) also shows whenever no data has arrived for a while.
 // Joystick (optional, Nano ESP32 only; leave it alone during startup):
 //   left/right = page, up/down = display refresh, press = graph, long press = overview
 // Don't print to Serial here: USB writes block forever if the PC never reads them.
@@ -14,6 +15,8 @@
 
 const uint16_t BLACK = 0x0000, WHITE = 0xFFFF, GREY = 0x8410, TRACK = 0x18E3;
 const uint16_t CPU_COLOUR = 0x05FF, GPU_COLOUR = 0x77E0, RAM_COLOUR = 0xFD20, HOT = 0xF800;
+const uint16_t EYE_COLOUR = 0xBDDF;  // lavender
+const unsigned long FRAME_MS = 40;  // sleep animation, at most 25 fps
 const int HOT_C = 85;
 const unsigned long STALE_MS = 5000;
 
@@ -22,9 +25,11 @@ BandCanvas canvas;  // draw off-screen, then push, to avoid flicker
 
 int cpu = -1, cpuTemp = -1, gpu = -1, gpuTemp = -1, ramUsed = -1, ramTotal = -1;
 unsigned long lastData = 0;
-bool haveData = false, waitingShown = false;
+bool haveData = false, sleepShown = false;
+unsigned long lastFrame = 0;
 
-enum { OVERVIEW, CPU_PAGE, GPU_PAGE, RAM_PAGE, PAGE_COUNT };
+enum { OVERVIEW, CPU_PAGE, GPU_PAGE, RAM_PAGE, SLEEP_PAGE, PAGE_COUNT };
+const int DATA_PAGES = SLEEP_PAGE;  // the joystick and footer dots skip the sleep page
 int page = OVERVIEW;
 bool graphView = false;
 const int REFRESH_S[] = {1, 2, 5};
@@ -141,7 +146,7 @@ void drawFooter(int y) {
     centred(text, y - 3, 1, WHITE);
     return;
   }
-  for (int i = 0; i < PAGE_COUNT; i++) {
+  for (int i = 0; i < DATA_PAGES; i++) {
     canvas.fillCircle(102 + i * 12, y, 3, i == page ? WHITE : TRACK);
   }
 }
@@ -192,12 +197,61 @@ void drawStats() {
   canvas.render(tft, paintStats);
 }
 
-void drawWaiting() {
-  canvas.render(tft, [] {
-    canvas.fillScreen(BLACK);
-    centred("PC Monitor", 95, 2, WHITE);
-    centred("waiting for data...", 125, 1, GREY);
-  });
+// Sleep when asked to, and while there is no fresh data to show.
+bool asleep() {
+  return page == SLEEP_PAGE || !haveData || millis() - lastData > STALE_MS;
+}
+
+uint16_t dimmed(uint16_t colour, float level) {  // level 0..1
+  uint16_t r = (colour >> 11) * level, g = ((colour >> 5) & 0x3F) * level, b = (colour & 0x1F) * level;
+  return (r << 11) | (g << 5) | b;
+}
+
+void thickLine(int x0, int y0, int x1, int y1, uint16_t colour) {
+  canvas.drawLine(x0, y0, x1, y1, colour);
+  canvas.drawLine(x0 + 1, y0, x1 + 1, y1, colour);
+  canvas.drawLine(x0, y0 + 1, x1, y1 + 1, colour);
+}
+
+// A closed cat eye: a crescent, thickest in the middle and pointed at both ends,
+// with its outer corner tilted up. side is -1 for the left eye, 1 for the right.
+void closedEye(int cx, int cy, int side, float breathe) {
+  const float halfWidth = 28, dip = 10 + 1.5f * breathe, thickness = 3.5f, tilt = 7;
+  for (int x = -halfWidth; x <= halfWidth; x++) {
+    float u = x / halfWidth, bulge = 1 - u * u;
+    float middle = cy + dip * bulge - side * tilt * u, half = thickness * bulge;
+    int top = lroundf(middle - half);
+    canvas.drawFastVLine(cx + x, top, max(1L, lroundf(middle + half) - top + 1), EYE_COLOUR);
+  }
+}
+
+void drawZ(float x, float y, float size, uint16_t colour) {
+  int left = lroundf(x - size / 2), right = lroundf(x + size / 2);
+  int top = lroundf(y - size / 2), bottom = lroundf(y + size / 2);
+  thickLine(left, top, right, top, colour);
+  thickLine(right, top, left, bottom, colour);
+  thickLine(left, bottom, right, bottom, colour);
+}
+
+void paintSleep(float t) {  // t in seconds
+  float breathe = sinf(t * TWO_PI / 4.0f);  // one slow breath every 4 s
+  int eyeY = 116 + lroundf(4 * breathe);
+  canvas.fillScreen(BLACK);
+  closedEye(80, eyeY, -1, breathe);
+  closedEye(160, eyeY, 1, breathe);
+  // Three Zs drift up and to the right, growing, then fade; each starts 1.2 s apart.
+  for (int i = 0; i < 3; i++) {
+    float p = fmodf(t + i * 1.2f, 3.6f) / 3.6f;
+    float level = p < 0.15f ? p / 0.15f : p > 0.6f ? (1 - p) / 0.4f : 1;
+    float x = 165 + 30 * p + 5 * sinf(p * TWO_PI * 1.5f), y = 80 - 50 * p;
+    drawZ(x, y, 7 + 11 * p, dimmed(EYE_COLOUR, level));
+  }
+}
+
+void drawSleep() {
+  lastFrame = millis();
+  float t = lastFrame / 1000.0f;  // fixed per frame, since bands are drawn at different times
+  canvas.render(tft, [t] { paintSleep(t); });
 }
 
 void handleLine() {
@@ -208,7 +262,7 @@ void handleLine() {
     page = v[0];
     graphView = v[1];
     refreshIndex = v[2];
-    if (haveData && !waitingShown) drawStats();
+    if (!asleep() && !sleepShown) drawStats();
     return;
   }
   if (sscanf(line, "S,%d,%d,%d,%d,%d,%d%n", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &used) != 6) return;
@@ -218,8 +272,9 @@ void handleLine() {
   haveData = true;
   recordHistory();
   // The 500 ms margin keeps "every N s" in step with one line per second.
-  if (waitingShown || millis() - lastDraw + 500 >= REFRESH_S[refreshIndex] * 1000UL) drawStats();
-  waitingShown = false;
+  if (!asleep() && !sleepShown && millis() - lastDraw + 500 >= REFRESH_S[refreshIndex] * 1000UL) {
+    drawStats();
+  }
 }
 
 int average(int pin, int count) {
@@ -259,7 +314,7 @@ bool pollJoystick() {
   if (stickArmed && max(abs(x), abs(y)) > 60) {
     stickArmed = false;  // one step per push
     if (abs(x) >= abs(y)) {
-      page = (page + (x > 0 ? 1 : PAGE_COUNT - 1)) % PAGE_COUNT;
+      page = (page + (x > 0 ? 1 : DATA_PAGES - 1)) % DATA_PAGES;  // leaves the sleep page too
     } else {
       refreshIndex = constrain(refreshIndex + (y > 0 ? 1 : -1), 0, 2);  // up = faster
       overlayUntil = now + 1500;
@@ -321,15 +376,17 @@ void loop() {
       overflow = true;
     }
   }
-  if (!waitingShown && (!haveData || millis() - lastData > STALE_MS)) {
-    drawWaiting();
-    waitingShown = true;
-  }
   bool changed = pollJoystick();
   if (overlayUntil && (long)(millis() - overlayUntil) >= 0) {
     overlayUntil = 0;
     changed = true;
   }
-  if (changed && haveData && !waitingShown) drawStats();
+  if (asleep()) {
+    if (!sleepShown || millis() - lastFrame >= FRAME_MS) drawSleep();
+    sleepShown = true;
+  } else if (sleepShown || changed) {
+    sleepShown = false;  // just woke up: show the stats at once
+    drawStats();
+  }
   delay(5);
 }

@@ -74,7 +74,13 @@ pass `--web-port`; to reach the page from other devices on your network, pass
 `./lcd enable pc_monitor --web-host 0.0.0.0`, and allow the port through the firewall:
 `sudo ufw allow from 192.168.0.0/16 to any port 8080 proto tcp`.
 
-The layout resets to the overview when the PC program restarts.
+The page also has a sleep page (sleeping cat eyes), which the screen shows by itself
+while no stats arrive. With auto-sleep on, the screen also sleeps once CPU, GPU and
+RAM usage all stay below the chosen percentage for a minute, and wakes as soon as
+any goes over it. Metrics that are unavailable are ignored.
+
+Your choices are saved in `~/.local/state/arduino-lcd/pc_monitor.json` and come back
+when the PC program restarts. Delete that file to go back to the defaults.
 
 On the Nano ESP32, the joystick changes the layout too (the web page doesn't see
 those changes):

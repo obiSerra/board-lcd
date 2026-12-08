@@ -39,6 +39,8 @@ dir="$root/tools/$tool"
 [[ "$tool" != */* && -f "$dir/$tool.ino" ]] || { echo "Unknown tool: $tool (try ./lcd list)" >&2; exit 1; }
 
 unit="lcd-$tool.service"
+# Where PC programs save settings; the boot service may write only here in your home.
+export LCD_STATE_DIR="$HOME/.local/state/arduino-lcd"
 unit_file="/etc/systemd/system/$unit"
 old_unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
 
@@ -88,6 +90,7 @@ case "$cmd" in
       exec_args+=" \"$arg\""
     done
     user="$(id -un)"
+    mkdir -p "$LCD_STATE_DIR"  # must exist before the service starts
     tmp="$(mktemp)"
     trap 'rm -f "$tmp"' EXIT
     cat > "$tmp" <<UNIT
@@ -98,11 +101,13 @@ StartLimitIntervalSec=0
 [Service]
 User=$user
 ExecStart="$python" "$dir/host.py"$exec_args
+Environment="LCD_STATE_DIR=$LCD_STATE_DIR"
 Restart=always
 RestartSec=10
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
+ReadWritePaths="$LCD_STATE_DIR"
 PrivateTmp=yes
 
 [Install]
