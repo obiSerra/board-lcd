@@ -3,21 +3,19 @@
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
+#include <BandCanvas.h>
+#include <LcdBoard.h>
 
-#define TFT_CS  D10
-#define TFT_DC  D9
-#define TFT_RST D8
-
-#define JOY_POWER D3  // powers the joystick (about 0.7 mA); never use for the display
-#define JOY_X     A0
-#define JOY_Y     A1
-#define JOY_SW    D2
+#ifndef HAS_JOYSTICK
+#error "joystick_test needs a board with a joystick (Nano ESP32)"
+#endif
 
 const uint16_t BLACK = 0x0000, WHITE = 0xFFFF, GREY = 0x8410, GREEN = 0x07E0, ORANGE = 0xFD20;
 const int DEAD_ZONE = 250;  // raw ADC counts of 4095
 
 Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
-GFXcanvas16 canvas(240, 240);
+BandCanvas canvas;  // whole frame, or bands on boards without PSRAM
+bool haveCanvas = false;
 int centreX, centreY;
 unsigned long lastPrint = 0, lastLoop = 0, maxGap = 0;
 int minX = 4095, maxX = 0, minY = 4095, maxY = 0, presses = 0;  // since boot
@@ -53,6 +51,7 @@ void setup() {
   pinMode(JOY_SW, INPUT_PULLUP);
   tft.begin();
   tft.fillScreen(BLACK);
+  haveCanvas = canvas.begin();
   delay(300);
   centreX = average(JOY_X, 64);
   centreY = average(JOY_Y, 64);
@@ -74,18 +73,19 @@ void loop() {
   wasPressed = pressed;
   char text[40];
 
-  if (canvas.getBuffer()) {
-    canvas.fillScreen(BLACK);
-    canvas.drawCircle(120, 120, 118, GREY);
-    canvas.drawFastHLine(70, 120, 100, GREY);
-    canvas.drawFastVLine(120, 70, 100, GREY);
-    canvas.fillCircle(120 + x / 2, 120 + y / 2, 10, pressed ? ORANGE : GREEN);
-    snprintf(text, sizeof(text), "X %d  Y %d", x, y);
-    centred(text, 185, 1, WHITE);
-    snprintf(text, sizeof(text), "raw %d / %d", rawX, rawY);
-    centred(text, 200, 1, GREY);
-    centred(pressed ? "PRESSED" : "joystick", 35, 2, pressed ? ORANGE : WHITE);
-    tft.drawRGBBitmap(0, 0, canvas.getBuffer(), 240, 240);
+  if (haveCanvas) {
+    canvas.render(tft, [&] {
+      canvas.fillScreen(BLACK);
+      canvas.drawCircle(120, 120, 118, GREY);
+      canvas.drawFastHLine(70, 120, 100, GREY);
+      canvas.drawFastVLine(120, 70, 100, GREY);
+      canvas.fillCircle(120 + x / 2, 120 + y / 2, 10, pressed ? ORANGE : GREEN);
+      snprintf(text, sizeof(text), "X %d  Y %d", x, y);
+      centred(text, 185, 1, WHITE);
+      snprintf(text, sizeof(text), "raw %d / %d", rawX, rawY);
+      centred(text, 200, 1, GREY);
+      centred(pressed ? "PRESSED" : "joystick", 35, 2, pressed ? ORANGE : WHITE);
+    });
   }
 
   // USB writes block forever if the PC holds the port open without reading,

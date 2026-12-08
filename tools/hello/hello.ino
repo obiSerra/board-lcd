@@ -1,12 +1,8 @@
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
+#include <LcdBoard.h>
 
-#define TFT_CS  D10
-#define TFT_DC  D9
-#define TFT_RST D8
-
-// Hardware SPI: SCK = D13, MOSI = D11
 Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
 
 void setup() {

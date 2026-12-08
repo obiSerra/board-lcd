@@ -2,12 +2,17 @@
 # Manage the LCD tools: each tools/<name>/ holds <name>.ino and optionally host.py.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fqbn=arduino:esp32:nano_nora
+
+# Supported boards: name, Arduino board ID (FQBN), USB vendor:product of its serial port.
+declare -A fqbns=([nano]=arduino:esp32:nano_nora [devkit]=esp32:esp32:esp32)
+declare -A usb_ids=([nano]=2341:0070 [devkit]=10c4:ea60)  # devkit: CP2102 USB-serial chip
 
 usage() {
   cat <<'USAGE'
 Usage: ./lcd list
-       ./lcd build|upload <tool>
+       ./lcd build|upload <tool> [nano|devkit]
+                                   board defaults to the connected one; build
+                                   with none connected builds for both
        ./lcd run <tool> [args]     run the PC program in this terminal
        ./lcd enable|disable <tool> start the PC program at boot, or stop doing so
        ./lcd status <tool>         show the boot service and its log
@@ -43,6 +48,25 @@ python_for_service() {
     [[ -x "$candidate" ]] && "$candidate" -c 'import serial' 2>/dev/null && { echo "$candidate"; return; }
   done
   return 1
+}
+
+# Print "<board> <port>" for each connected supported board.
+connected_boards() {
+  local dev props vid pid board
+  for dev in /dev/ttyACM* /dev/ttyUSB*; do
+    [[ -e "$dev" ]] || continue
+    props="$(udevadm info -q property -n "$dev" 2>/dev/null)" || continue
+    vid="$(sed -n 's/^ID_VENDOR_ID=//p' <<<"$props")"
+    pid="$(sed -n 's/^ID_MODEL_ID=//p' <<<"$props")"
+    for board in "${!usb_ids[@]}"; do
+      [[ "$vid:$pid" == "${usb_ids[$board]}" ]] && echo "$board $dev"
+    done
+  done
+}
+
+compile() {  # <board>
+  echo "Building $tool for $1 (${fqbns[$1]})"
+  arduino-cli compile -b "${fqbns[$1]}" --libraries "$root/libraries" "$dir"
 }
 
 # Remove the per-login service used by earlier versions.
@@ -95,12 +119,23 @@ UNIT
     echo "$tool will no longer start at boot" ;;
   status)
     systemctl --no-pager status "$unit" || true ;;
-  build) arduino-cli compile -b "$fqbn" "$dir" ;;
-  upload)
-    arduino-cli compile -b "$fqbn" "$dir"
-    port="$(arduino-cli board list | awk -v f="$fqbn" '$1 ~ /^\/dev\// && index($0, f) {print $1; exit}')"
-    [[ -n "$port" ]] || { echo "Nano ESP32 not found" >&2; exit 1; }
-    arduino-cli upload -b "$fqbn" -p "$port" "$dir" ;;
+  build|upload)
+    board="${3:-}"
+    [[ -z "$board" || -n "${fqbns[$board]:-}" ]] || { echo "Unknown board: $board (nano or devkit)" >&2; exit 1; }
+    found="$(connected_boards | grep -E "^${board:-[a-z]+} " || true)"
+    if [[ "$cmd" == build ]]; then
+      if [[ -n "$board" ]]; then compile "$board"
+      elif [[ $(wc -l <<<"$found") -eq 1 && -n "$found" ]]; then compile "${found%% *}"
+      else for board in nano devkit; do compile "$board"; done
+      fi
+      exit
+    fi
+    [[ -n "$found" ]] || { echo "No ${board:-supported} board connected" >&2; exit 1; }
+    [[ $(wc -l <<<"$found") -eq 1 ]] || { echo "Several boards connected; name one: ./lcd upload $tool nano|devkit" >&2; exit 1; }
+    read -r board port <<<"$found"
+    compile "$board"
+    echo "Uploading to $board on $port"
+    arduino-cli upload -b "${fqbns[$board]}" -p "$port" "$dir" ;;
   run)
     [[ -f "$dir/host.py" ]] || { echo "$tool has no PC program" >&2; exit 1; }
     exec python3 "$dir/host.py" "${@:3}" ;;

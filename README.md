@@ -1,34 +1,46 @@
-# Arduino Nano ESP32 + GC9A01 round LCD
+# ESP32 + GC9A01 round LCD
 
 Display: ARCELI 1.28" round IPS TFT ([Amazon listing](https://www.amazon.it/dp/B0CFXW8TTH)).
 Listing specs: GC9A01 driver, 240x240, SPI, 3-5 V supply, 38 x 45.5 x 3.2 mm module.
 
+## Boards
+
+| Board | `./lcd` name | Arduino board ID |
+|-------|--------------|------------------|
+| Arduino Nano ESP32 | `nano` | `arduino:esp32:nano_nora` |
+| ESP32-WROOM-32 DevKit, 30 pins, CP2102 USB chip (e.g. ELEGOO) | `devkit` | `esp32:esp32:esp32` |
+
+Pins for each board are in [LcdBoard.h](libraries/LcdBoard/src/LcdBoard.h).
+
 ## Wiring
 
-| Display     | Nano ESP32 |
-|-------------|------------|
-| VCC         | 3V3        |
-| GND         | GND        |
-| SCL (clock) | D13 (SCK)  |
-| SDA (data)  | D11 (MOSI) |
-| CS          | D10        |
-| DC          | D9         |
-| RST         | D8         |
+Power the display from **3V3**, never from VIN or VBUS (5 V). Both boards use 3.3 V
+logic, so no level shifter is needed. SCL/SDA are SPI signals here, not I2C.
 
-Optional HW-504 joystick (ignore its "+5V" label; never connect it to VBUS):
+| Display     | Nano ESP32 | DevKit |
+|-------------|------------|--------|
+| VCC         | 3V3        | 3V3    |
+| GND         | GND        | GND    |
+| SCL (clock) | D13        | D18    |
+| SDA (data)  | D11        | D23    |
+| CS          | D10        | D5     |
+| DC          | D9         | D21    |
+| RST         | D8         | D22    |
 
-| Joystick | Nano ESP32 |
-|----------|------------|
-| GND      | GND        |
-| +5V      | D3 (set HIGH by the sketch, 3.3 V) |
-| VRx      | A0         |
-| VRy      | A1         |
-| SW       | D2         |
+Optional HW-504 joystick (ignore its "+5V" label; the sketch powers it from a pin at 3.3 V):
+
+| Joystick | Nano ESP32 | DevKit |
+|----------|------------|--------|
+| GND      | GND        | GND    |
+| +5V      | D3         | D33    |
+| VRx      | A0         | D34    |
+| VRy      | A1         | D35    |
+| SW       | D2         | D32    |
 
 Don't touch the stick while the board starts: its centre is calibrated then.
 
-SCL/SDA are SPI signals here, not I2C. CS, DC and RST can move to other free pins.
-Powered from 3V3, with 3.3 V logic from the Nano: no level shifter is needed.
+On the DevKit, leave D0, D2, D12 and D15 free (they set how the board starts),
+and RX0/TX0 (USB serial). D34-D39 (and VP/VN) are inputs without pull-ups.
 
 ## Tools
 
@@ -40,13 +52,16 @@ Powered from 3V3, with 3.3 V logic from the Nano: no level shifter is needed.
 | `pc_monitor` | CPU, GPU and RAM of this PC, sent over USB     |
 
     ./lcd list
-    ./lcd build <tool>
-    ./lcd upload <tool>
+    ./lcd build <tool> [nano|devkit]    # no board connected or named: builds for both
+    ./lcd upload <tool> [nano|devkit]   # board defaults to the connected one
     ./lcd run <tool>      # PC-side program, if the tool has one
     ./lcd enable <tool>   # start its PC program at boot (undo: disable)
     ./lcd status <tool>   # service state and log
 
 To add a tool, create `tools/<name>/<name>.ino`, plus `host.py` if it needs a PC program.
+Include `<LcdBoard.h>` for the pins. For an off-screen frame, use `BandCanvas` from
+[BandCanvas.h](libraries/LcdBoard/src/BandCanvas.h): the DevKit has no PSRAM, so it
+draws the frame in two bands, calling your drawing function once per band.
 
 ### pc_monitor controls
 
@@ -59,16 +74,32 @@ To add a tool, create `tools/<name>/<name>.ino`, plus `host.py` if it needs a PC
 
 To use the monitor on another computer, follow [INSTALL.md](INSTALL.md).
 
+    arduino-cli core install arduino:esp32        # Nano ESP32
+    arduino-cli config add board_manager.additional_urls \
+        https://espressif.github.io/arduino-esp32/package_esp32_index.json
+    arduino-cli core update-index
+    arduino-cli core install esp32:esp32          # DevKit
     arduino-cli lib install "Adafruit GC9A01A"
-    sudo cp udev/60-arduino-nano-esp32.rules /etc/udev/rules.d/
+    sudo cp udev/60-arduino-lcd.rules /etc/udev/rules.d/
     sudo udevadm control --reload-rules      # then replug the board
 
 `pc_monitor` needs Python 3 with pyserial, and `nvidia-smi` for GPU stats.
+Building also needs pyserial in the `python` that `arduino-cli` finds first in
+`PATH`: the ESP32 upload tool is a Python script.
+
+The sketches use the local [LcdBoard](libraries/LcdBoard) library; `./lcd` passes it to
+`arduino-cli`. To build in the Arduino IDE instead, copy that folder into your
+Arduino `libraries` folder.
 
 ## Troubleshooting
 
-- Vertical noisy lines: CS and DC were swapped. Check CS = D10 and DC = D9.
+- Vertical noisy lines: CS and DC were swapped. Check them against the wiring table.
 - `LIBUSB_ERROR_ACCESS` on upload (Linux): the udev rule
   is missing or the board wasn't replugged after adding it. See Setup.
-- `diag` cycles colours at a slow 2 MHz SPI clock, with the RGB LED matching
-  the screen, to separate wiring problems from speed problems.
+- DevKit upload stuck at "Connecting...": hold BOOT until writing starts.
+  Stop `pc_monitor` first if it is enabled (`./lcd disable pc_monitor`): it holds the port.
+- `ModuleNotFoundError: No module named 'serial'` while building: install pyserial
+  for the `python` in your `PATH` (see Setup).
+- `diag` cycles colours at a slow 2 MHz SPI clock, to separate wiring problems
+  from speed problems. The Nano's RGB LED shows the colour the screen should be;
+  the DevKit's blue LED lights during the blue step.

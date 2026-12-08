@@ -1,27 +1,39 @@
-// Slow-SPI diagnostic. The onboard RGB LED shows the colour the screen should be.
+// Slow-SPI diagnostic. The onboard LED shows the colour the screen should be:
+// the Nano's RGB LED shows each colour, the DevKit's blue LED only blue.
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
+#include <LcdBoard.h>
 
-#define TFT_CS  D10
-#define TFT_DC  D9
-#define TFT_RST D8
 #define SPI_HZ  2000000  // library default is 24 MHz
 
 Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
 
-void show(uint16_t colour, bool r, bool g, bool b) {
+void led(bool r, bool g, bool b) {
+#ifdef HAS_RGB_LED
   digitalWrite(LED_RED, !r);  // RGB LED is active low
   digitalWrite(LED_GREEN, !g);
   digitalWrite(LED_BLUE, !b);
+#else
+  digitalWrite(BLUE_LED, b && !r && !g);
+#endif
+}
+
+void show(uint16_t colour, bool r, bool g, bool b) {
+  led(r, g, b);
   tft.fillScreen(colour);
   delay(2000);
 }
 
 void setup() {
+#ifdef HAS_RGB_LED
   pinMode(LED_RED, OUTPUT);
   pinMode(LED_GREEN, OUTPUT);
   pinMode(LED_BLUE, OUTPUT);
+#else
+  pinMode(BLUE_LED, OUTPUT);
+#endif
+  led(false, false, false);
   delay(500);  // let display power settle
 }
 
@@ -35,8 +47,6 @@ void loop() {
   tft.setTextSize(3);
   tft.setCursor(66, 108);
   tft.print("Hello!");
-  digitalWrite(LED_RED, HIGH);
-  digitalWrite(LED_GREEN, HIGH);
-  digitalWrite(LED_BLUE, HIGH);
+  led(false, false, false);
   delay(3000);
 }

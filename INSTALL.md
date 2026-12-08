@@ -15,7 +15,7 @@ Windows and macOS are not supported.
 
 3. Allow access to the board (once per computer):
 
-       sudo cp udev/60-arduino-nano-esp32.rules /etc/udev/rules.d/
+       sudo cp udev/60-arduino-lcd.rules /etc/udev/rules.d/
        sudo udevadm control --reload-rules
 
 4. Connect the board with a USB data cable. If it was already connected, replug it.
@@ -47,7 +47,7 @@ board between them freely.
 
 | Message | Fix |
 |---|---|
-| `Nano ESP32 not connected` | Check the cable (it must carry data) and `lsusb -d 2341:0070` |
+| `No supported board connected` | Check the cable (it must carry data) and `lsusb`: look for `2341:0070` (Nano ESP32) or `10c4:ea60` (DevKit) |
 | `Permission denied` | Repeat step 3, then replug the board |
 | `Could not exclusively lock port` | The monitor is already running; check `./lcd status pc_monitor` |
 | `pyserial is missing` | Repeat step 2 |
@@ -57,6 +57,10 @@ board between them freely.
 
 Install `arduino-cli`, then:
 
-    arduino-cli core install arduino:esp32
+    arduino-cli core install arduino:esp32        # Nano ESP32
+    arduino-cli config add board_manager.additional_urls \
+        https://espressif.github.io/arduino-esp32/package_esp32_index.json
+    arduino-cli core update-index
+    arduino-cli core install esp32:esp32          # ESP32 DevKit
     arduino-cli lib install "Adafruit GC9A01A"
     ./lcd upload pc_monitor

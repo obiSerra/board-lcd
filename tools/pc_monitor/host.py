@@ -12,7 +12,10 @@ from pathlib import Path
 import serial
 from serial.tools import list_ports
 
-USB_VID, USB_PID = 0x2341, 0x0070  # Arduino Nano ESP32
+BOARDS = {
+    (0x2341, 0x0070): "Nano ESP32",
+    (0x10C4, 0xEA60): "ESP32 DevKit",  # CP2102 USB-serial chip
+}
 CPU_SENSORS = {"coretemp", "k10temp"}  # Intel, AMD
 RETRY_SECONDS = 3
 
@@ -85,13 +88,13 @@ def gpu_stats() -> tuple[int, int]:
 
 
 def find_port() -> str | None:
-    """Find the Nano ESP32's serial port.
+    """Find a supported board's serial port.
 
     Returns:
-        The device path, or None if not connected.
+        The device path of the first one found, or None if none is connected.
     """
     for port in list_ports.comports():
-        if (port.vid, port.pid) == (USB_VID, USB_PID):
+        if (port.vid, port.pid) in BOARDS:
             return port.device
     return None
 
@@ -110,8 +113,32 @@ def connect(port: str | None) -> serial.Serial:
     """
     device = port or find_port()
     if device is None:
-        raise serial.SerialException("Nano ESP32 not connected")
-    return serial.Serial(device, 115200, timeout=1, write_timeout=2, exclusive=True)
+        raise serial.SerialException("No supported board connected")
+    link = serial.Serial(timeout=1, write_timeout=2, exclusive=True)
+    link.port = device
+    link.baudrate = 115200
+    if is_devkit(device):
+        # Its DTR/RTS lines drive the reset and boot pins: keep both released,
+        # or opening the port restarts the board.
+        link.dtr = False
+        link.rts = False
+    link.open()
+    return link
+
+
+def is_devkit(device: str) -> bool:
+    """Tell whether a serial port belongs to the ESP32 DevKit.
+
+    Args:
+        device: Device path.
+
+    Returns:
+        True if its USB ID is the DevKit's.
+    """
+    return any(
+        port.device == device and BOARDS.get((port.vid, port.pid)) == "ESP32 DevKit"
+        for port in list_ports.comports()
+    )
 
 
 def samples(interval: float) -> Iterator[str]:

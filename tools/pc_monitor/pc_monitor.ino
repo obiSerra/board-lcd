@@ -1,21 +1,14 @@
 // PC monitor: shows CPU, GPU and RAM usage sent over USB serial by host.py.
 // Protocol, one line per update, -1 = unavailable:
 //   S,<cpu %>,<cpu C>,<gpu %>,<gpu C>,<ram used MB>,<ram total MB>
-// Joystick (optional; leave it alone during startup):
+// Joystick (optional, Nano ESP32 only; leave it alone during startup):
 //   left/right = page, up/down = display refresh, press = graph, long press = overview
 // Don't print to Serial here: USB writes block forever if the PC never reads them.
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_GC9A01A.h>
-
-#define TFT_CS  D10
-#define TFT_DC  D9
-#define TFT_RST D8
-
-#define JOY_POWER D3  // powers the joystick (about 0.7 mA)
-#define JOY_X     A0
-#define JOY_Y     A1
-#define JOY_SW    D2
+#include <BandCanvas.h>
+#include <LcdBoard.h>
 
 const uint16_t BLACK = 0x0000, WHITE = 0xFFFF, GREY = 0x8410, TRACK = 0x18E3;
 const uint16_t CPU_COLOUR = 0x05FF, GPU_COLOUR = 0x77E0, RAM_COLOUR = 0xFD20, HOT = 0xF800;
@@ -23,7 +16,7 @@ const int HOT_C = 85;
 const unsigned long STALE_MS = 5000;
 
 Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
-GFXcanvas16 canvas(240, 240);  // draw off-screen, then push, to avoid flicker
+BandCanvas canvas;  // draw off-screen, then push, to avoid flicker
 
 int cpu = -1, cpuTemp = -1, gpu = -1, gpuTemp = -1, ramUsed = -1, ramTotal = -1;
 unsigned long lastData = 0;
@@ -40,6 +33,8 @@ const int HISTORY = 120;             // samples kept, one per line received
 int8_t history[3][HISTORY];          // cpu, gpu, ram; -1 = unavailable
 int historyCount = 0, historyNext = 0;
 
+bool showOverlay = false;  // fixed per frame, since bands are drawn at different times
+
 bool joystickPresent = false;
 int centreX = 0, centreY = 0;
 bool stickArmed = true;
@@ -49,10 +44,6 @@ unsigned long buttonChanged = 0, pressedAt = 0;
 char line[64];
 size_t lineLen = 0;
 bool overflow = false;
-
-void push() {
-  tft.drawRGBBitmap(0, 0, canvas.getBuffer(), 240, 240);
-}
 
 void centred(const char *text, int y, uint8_t size, uint16_t colour) {
   canvas.setTextSize(size);
@@ -142,7 +133,7 @@ void plot(int which) {
 }
 
 void drawFooter(int y) {
-  if ((long)(overlayUntil - millis()) > 0) {
+  if (showOverlay) {
     char text[16];
     snprintf(text, sizeof(text), "every %d s", REFRESH_S[refreshIndex]);
     centred(text, y - 3, 1, WHITE);
@@ -153,10 +144,9 @@ void drawFooter(int y) {
   }
 }
 
-void drawStats() {
+void paintStats() {
   char text[24], detail[24];
   int which = page - 1;  // metric of a detail page
-  lastDraw = millis();
   canvas.fillScreen(BLACK);
   if (graphView) {
     if (page == OVERVIEW) {
@@ -192,14 +182,20 @@ void drawStats() {
     centred(detail, 152, 2, detailColour);
     drawFooter(195);
   }
-  push();
+}
+
+void drawStats() {
+  lastDraw = millis();
+  showOverlay = (long)(overlayUntil - lastDraw) > 0;
+  canvas.render(tft, paintStats);
 }
 
 void drawWaiting() {
-  canvas.fillScreen(BLACK);
-  centred("PC Monitor", 95, 2, WHITE);
-  centred("waiting for data...", 125, 1, GREY);
-  push();
+  canvas.render(tft, [] {
+    canvas.fillScreen(BLACK);
+    centred("PC Monitor", 95, 2, WHITE);
+    centred("waiting for data...", 125, 1, GREY);
+  });
 }
 
 void handleLine() {
@@ -222,6 +218,7 @@ int average(int pin, int count) {
 }
 
 void startJoystick() {
+#ifdef HAS_JOYSTICK
   pinMode(JOY_POWER, OUTPUT);
   digitalWrite(JOY_POWER, HIGH);
   pinMode(JOY_SW, INPUT_PULLUP);
@@ -229,6 +226,7 @@ void startJoystick() {
   centreX = average(JOY_X, 64);
   centreY = average(JOY_Y, 64);
   joystickPresent = centreX > 1200 && centreX < 2900 && centreY > 1200 && centreY < 2900;
+#endif
 }
 
 // -100..100 relative to the calibrated centre.
@@ -239,6 +237,9 @@ int axis(int pin, int centre) {
 
 // Returns true if something on screen should change.
 bool pollJoystick() {
+#ifndef HAS_JOYSTICK
+  return false;
+#else
   if (!joystickPresent) return false;
   bool changed = false;
   unsigned long now = millis();
@@ -278,6 +279,7 @@ bool pollJoystick() {
     changed = true;
   }
   return changed;
+#endif
 }
 
 void setup() {
@@ -285,7 +287,7 @@ void setup() {
   tft.begin();
   tft.fillScreen(BLACK);
   startJoystick();
-  if (!canvas.getBuffer()) {
+  if (!canvas.begin()) {
     tft.fillScreen(BLACK);
     tft.setTextColor(WHITE);
     tft.setCursor(80, 116);

@@ -1,0 +1,6 @@
+# Serial access for plugdev and the logged-in user, and keep ModemManager away.
+# Arduino Nano ESP32: also DFU upload.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2341", ATTR{idProduct}=="0070", MODE="0660", GROUP="plugdev", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2341", ATTRS{idProduct}=="0070", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+# ESP32 DevKit (CP2102 USB-serial chip).
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", MODE="0660", GROUP="plugdev", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
