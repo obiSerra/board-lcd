@@ -28,9 +28,9 @@ BOARDS = {
 }
 CPU_SENSORS = {"coretemp", "k10temp"}  # Intel, AMD
 RETRY_SECONDS = 3
-# Resend the web page's address this often: the board drops lines that arrive while
-# it restarts, e.g. right after an upload, and the port stays open meanwhile.
-ADDRESS_SECONDS = 10
+# Resend the web page's address and the alarm this often: the board drops lines that
+# arrive while it restarts, e.g. right after an upload, and the port stays open meanwhile.
+RESEND_SECONDS = 10
 PAGE_FILE = Path(__file__).with_name("index.html")
 # Where the layout is saved; ./lcd sets LCD_STATE_DIR for both run and the boot service.
 STATE_DIR = Path(
@@ -45,6 +45,11 @@ REFRESH_SECONDS = (1, 2, 5)
 # percentage for QUIET_SECONDS; 0 turns it off.
 AUTO_SLEEP_PERCENT = (0, 5, 10, 20, 30)
 QUIET_SECONDS = 60
+# Alarm: the screen blinks red once CPU, GPU or RAM usage stays over this percentage,
+# or a temperature at or above HOT_C, for ALARM_SECONDS; 0 turns it off.
+ALARM_PERCENT = (0, 80, 90, 95)
+HOT_C = 85  # the sketch shows temperatures from here in red
+ALARM_SECONDS = 5
 # --web-host values that listen on every interface.
 ALL_INTERFACES = {"", "0.0.0.0", "::"}
 CHOICES = {
@@ -52,6 +57,7 @@ CHOICES = {
     "view": VIEWS,
     "refresh": REFRESH_SECONDS,
     "auto_sleep": AUTO_SLEEP_PERCENT,
+    "alarm": ALARM_PERCENT,
 }
 
 
@@ -73,6 +79,7 @@ class State:
             "view": "values",
             "refresh": 1,
             "auto_sleep": 0,
+            "alarm": 90,
         }
         self.version = 0
         self.port: str | None = None
@@ -80,6 +87,9 @@ class State:
         # When all metrics went below the auto-sleep threshold.
         self.quiet_since: float | None = None
         self.auto_asleep = False
+        # When something went over the alarm threshold.
+        self.over_since: float | None = None
+        self.alarm = False
         # Where the web page listens, once it has started.
         self.web: tuple[str, int] | None = None
         self.load()
@@ -133,11 +143,14 @@ class State:
             if "auto_sleep" in changes:  # a new threshold restarts the quiet minute
                 self.quiet_since = None
                 self.auto_asleep = False
+            if "alarm" in changes:  # likewise the 5 s over the alarm threshold
+                self.over_since = None
+                self.alarm = False
             self.version += 1
         self.changed.set()
 
     def note_stats(self, stats: dict[str, int]) -> None:
-        """Store a sample and update auto-sleep.
+        """Store a sample and update auto-sleep and the alarm.
 
         Args:
             stats: As returned by Sampler.read.
@@ -158,6 +171,16 @@ class State:
             if asleep != self.auto_asleep:
                 self.auto_asleep = asleep
                 self.version += 1  # the stream loop then sends the new page
+            limit = self.layout["alarm"]
+            over = limit > 0 and (
+                any(value > limit for value in percentages(stats))
+                or max(stats["cpu_temp"], stats["gpu_temp"]) >= HOT_C
+            )
+            if not over:
+                self.over_since = None
+            elif self.over_since is None:
+                self.over_since = now
+            self.alarm = over and now - self.over_since >= ALARM_SECONDS
 
     def disconnected(self) -> None:
         """Forget the board's stats and auto-sleep after it goes away."""
@@ -166,6 +189,8 @@ class State:
             self.stats = {}
             self.quiet_since = None
             self.auto_asleep = False
+            self.over_since = None
+            self.alarm = False
 
     def control_line(self) -> tuple[int, str]:
         """Encode the layout for the sketch.
@@ -214,6 +239,9 @@ class State:
                 "stats": dict(self.stats),
                 "auto_asleep": self.auto_asleep,
                 "quiet_seconds": QUIET_SECONDS,
+                "alarm": self.alarm,
+                "alarm_seconds": ALARM_SECONDS,
+                "hot_c": HOT_C,
             }
 
 
@@ -477,20 +505,28 @@ def stream(link: serial.Serial, interval: float, state: State) -> None:
     """
     sampler = Sampler()
     sent_version = -1  # always send the layout first: the board may have restarted
-    sent_address = None  # and the web page's address
-    address_sent_at = 0.0
+    sent = {}  # the web page's address and the alarm, by line type
+    sent_at = 0.0
     next_sample = time.monotonic() + interval
     while True:
         version, control = state.control_line()
         if version != sent_version:
             link.write(control.encode("ascii"))
             sent_version = version
-        address = state.web_address()  # may change, e.g. on a new DHCP lease
+        with state.lock:
+            alarm = state.alarm
+        lines = {
+            "W": state.web_address(),  # may change, e.g. on a new DHCP lease
+            "A": str(int(alarm)),
+        }
         now = time.monotonic()
-        if address != sent_address or now - address_sent_at >= ADDRESS_SECONDS:
-            link.write(f"W,{address}\n".encode("ascii", errors="replace"))
-            sent_address = address
-            address_sent_at = now
+        resend = now - sent_at >= RESEND_SECONDS
+        if resend:
+            sent_at = now
+        for kind, value in lines.items():
+            if resend or sent.get(kind) != value:
+                link.write(f"{kind},{value}\n".encode("ascii", errors="replace"))
+                sent[kind] = value
         remaining = next_sample - time.monotonic()
         if remaining > 0:
             state.changed.wait(remaining)

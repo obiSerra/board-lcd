@@ -3,8 +3,10 @@
 //   S,<cpu %>,<cpu C>,<gpu %>,<gpu C>,<ram used MB>,<ram total MB>
 // and, from host.py's web page, a layout change:
 //   C,<page 0-4: overview cpu gpu ram sleep>,<graph 0/1>,<refresh 0-2: every 1, 2, 5 s>
-// and the web page's address, shown on the overview (empty: none), resent every 10 s:
+// and, resent every 10 s, the web page's address, shown on the overview (empty: none),
+// and the alarm, which blinks the background red (shows the overview if on the sleep page):
 //   W,<address>
+//   A,<alarm 0/1>
 // The sleep page (sleeping eyes) also shows whenever no data has arrived for a while.
 // Joystick (optional, Nano ESP32 only; leave it alone during startup):
 //   left/right = page, up/down = display refresh, press = graph, long press = overview
@@ -18,6 +20,8 @@
 const uint16_t BLACK = 0x0000, WHITE = 0xFFFF, GREY = 0x8410, TRACK = 0x18E3;
 const uint16_t CPU_COLOUR = 0x05FF, GPU_COLOUR = 0x77E0, RAM_COLOUR = 0xFD20, HOT = 0xF800;
 const uint16_t EYE_COLOUR = 0xBDDF;  // lavender
+const uint16_t ALARM_RED = 0xA000, LIGHT_GREY = 0xC618;
+const unsigned long BLINK_MS = 500;  // red, then black, for this long each
 const unsigned long FRAME_MS = 40;  // sleep animation, at most 25 fps
 const int HOT_C = 85;
 const unsigned long STALE_MS = 5000;
@@ -43,6 +47,10 @@ int8_t history[3][HISTORY];          // cpu, gpu, ram; -1 = unavailable
 int historyCount = 0, historyNext = 0;
 
 bool showOverlay = false;  // fixed per frame, since bands are drawn at different times
+
+bool alarmOn = false;
+unsigned long alarmSince = 0;
+bool alarmRed = false;  // red background in this frame; fixed per frame like showOverlay
 
 bool joystickPresent = false;
 int centreX = 0, centreY = 0;
@@ -143,6 +151,15 @@ void plot(int which) {
   }
 }
 
+int shownPage() {
+  return page == SLEEP_PAGE ? OVERVIEW : page;
+}
+
+// Red text would vanish on the alarm's red background.
+uint16_t readable(uint16_t colour) {
+  return alarmRed && colour == HOT ? WHITE : colour;
+}
+
 void drawFooter(int y) {
   if (showOverlay) {
     char text[16];
@@ -151,16 +168,17 @@ void drawFooter(int y) {
     return;
   }
   for (int i = 0; i < DATA_PAGES; i++) {
-    canvas.fillCircle(102 + i * 12, y, 3, i == page ? WHITE : TRACK);
+    canvas.fillCircle(102 + i * 12, y, 3, i == shownPage() ? WHITE : TRACK);
   }
 }
 
 void paintStats() {
   char text[24], detail[24];
-  int which = page - 1;  // metric of a detail page
-  canvas.fillScreen(BLACK);
+  int shown = shownPage();
+  int which = shown - 1;  // metric of a detail page
+  canvas.fillScreen(alarmRed ? ALARM_RED : BLACK);
   if (graphView) {
-    if (page == OVERVIEW) {
+    if (shown == OVERVIEW) {
       for (int i = 0; i < 3; i++) {
         canvas.setTextSize(1);
         canvas.setTextColor(colourOf(i));
@@ -173,16 +191,16 @@ void paintStats() {
       centred(text, 45, 2, colourOf(which));
     }
     for (int i = 0; i <= 2; i++) canvas.drawFastHLine(40, 75 + i * 45, 161, TRACK);
-    if (page == OVERVIEW) for (int i = 0; i < 3; i++) plot(i);
+    if (shown == OVERVIEW) for (int i = 0; i < 3; i++) plot(i);
     else plot(which);
     drawFooter(190);
-  } else if (page == OVERVIEW) {
+  } else if (shown == OVERVIEW) {
     for (int i = 0; i < 3; i++) {
       ring(percentOf(i), 118 - 14 * i, colourOf(i));
-      uint16_t detailColour = detailOf(i, detail, sizeof(detail));
+      uint16_t detailColour = readable(detailOf(i, detail, sizeof(detail)));
       metric(nameOf(i), percentOf(i), detail, 64 + 34 * i, colourOf(i), detailColour);
     }
-    centred(webAddress, 166, 1, GREY);
+    centred(webAddress, 166, 1, alarmRed ? LIGHT_GREY : GREY);
     drawFooter(186);
   } else {
     ring(percentOf(which), 118, colourOf(which));
@@ -190,21 +208,28 @@ void paintStats() {
     if (percentOf(which) < 0) snprintf(text, sizeof(text), "--");
     else snprintf(text, sizeof(text), "%d%%", constrain(percentOf(which), 0, 100));
     centred(text, 95, 5, WHITE);
-    uint16_t detailColour = detailOf(which, detail, sizeof(detail));
+    uint16_t detailColour = readable(detailOf(which, detail, sizeof(detail)));
     centred(detail, 152, 2, detailColour);
     drawFooter(195);
   }
 }
 
+// Whether the alarm's background should be red right now.
+bool alarmPhase() {
+  return alarmOn && (millis() - alarmSince) / BLINK_MS % 2 == 0;
+}
+
 void drawStats() {
   lastDraw = millis();
   showOverlay = (long)(overlayUntil - lastDraw) > 0;
+  alarmRed = alarmPhase();
   canvas.render(tft, paintStats);
 }
 
-// Sleep when asked to, and while there is no fresh data to show.
+// Sleep while there is no fresh data to show, and when asked to unless there's an alarm.
 bool asleep() {
-  return page == SLEEP_PAGE || !haveData || millis() - lastData > STALE_MS;
+  if (!haveData || millis() - lastData > STALE_MS) return true;
+  return page == SLEEP_PAGE && !alarmOn;
 }
 
 uint16_t dimmed(uint16_t colour, float level) {  // level 0..1
@@ -266,8 +291,14 @@ void handleLine() {
     strlcpy(address, line + 2, sizeof(address));
     if (strcmp(address, webAddress) == 0) return;  // a repeat: nothing to redraw
     strcpy(webAddress, address);
-    if (page == OVERVIEW && !graphView && !asleep() && !sleepShown) drawStats();
+    if (shownPage() == OVERVIEW && !graphView && !asleep() && !sleepShown) drawStats();
     return;
+  }
+  if (sscanf(line, "A,%d%n", &v[0], &used) == 1 && line[used] == '\0') {
+    if ((v[0] != 0) == alarmOn) return;  // a repeat: nothing to redraw
+    alarmOn = v[0] != 0;
+    alarmSince = millis();  // start with red
+    return;  // loop() redraws: the blink phase has changed
   }
   if (sscanf(line, "C,%d,%d,%d%n", &v[0], &v[1], &v[2], &used) == 3 && line[used] == '\0') {
     if (v[0] < 0 || v[0] >= PAGE_COUNT || v[1] < 0 || v[1] > 1 || v[2] < 0 || v[2] > 2) return;
@@ -397,7 +428,7 @@ void loop() {
   if (asleep()) {
     if (!sleepShown || millis() - lastFrame >= FRAME_MS) drawSleep();
     sleepShown = true;
-  } else if (sleepShown || changed) {
+  } else if (sleepShown || changed || alarmPhase() != alarmRed) {
     sleepShown = false;  // just woke up: show the stats at once
     drawStats();
   }

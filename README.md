@@ -81,6 +81,12 @@ while no stats arrive. With auto-sleep on, the screen also sleeps once CPU, GPU 
 RAM usage all stay below the chosen percentage for a minute, and wakes as soon as
 any goes over it. Metrics that are unavailable are ignored.
 
+The alarm makes the background blink red (every half second) once CPU, GPU or RAM
+usage stays over the chosen percentage (90% by default) for 5 seconds, or the CPU
+or GPU temperature reaches 85 C. It stops as soon as everything is back under. During
+an alarm the values refresh with each blink, and the sleep page gives way to the
+overview. Choose Off on the page to turn it off.
+
 Your choices are saved in `~/.local/state/arduino-lcd/pc_monitor.json` and come back
 when the PC program restarts. Delete that file to go back to the defaults.
 

@@ -37,6 +37,8 @@
     box-shadow: 0 0 0 10px #1b1d22, 0 0 0 11px var(--line);
   }
   .screen svg { width: 100%; height: 100%; display: block; }
+  .screen.alarm { animation: alarm 1s step-end infinite; }  /* as the board: 0.5 s red, 0.5 s black */
+  @keyframes alarm { 0% { background: #a50000; } 50% { background: #000; } }
   .screen text { font-family: ui-monospace, monospace; text-anchor: middle; }
   .note { color: var(--muted); font-size: 12px; text-align: center; margin-top: 18px; }
   .eye { fill: #b8b8ff; }
@@ -52,13 +54,16 @@
     60% { opacity: 1; }
     100% { transform: translate(30px, -50px) scale(1.6); opacity: 0; }
   }
-  @media (prefers-reduced-motion: reduce) { .face, .z { animation: none; opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) {
+    .face, .z { animation: none; opacity: 1; }
+    .screen.alarm { animation: none; background: #a50000; }
+  }
 </style>
 </head>
 <body>
 <main>
   <div>
-    <div class="screen"><svg id="preview" viewBox="0 0 240 240" role="img" aria-label="Screen preview"></svg></div>
+    <div class="screen" id="screen"><svg id="preview" viewBox="0 0 240 240" role="img" aria-label="Screen preview"></svg></div>
     <p class="note">Preview of the screen</p>
   </div>
   <div>
@@ -81,6 +86,11 @@
       <div class="segmented" data-key="auto_sleep"></div>
       <div class="hint" id="auto-status"></div>
     </div>
+    <div class="group">
+      <div class="label" id="alarm-label">Blink red when CPU, GPU or RAM stays over</div>
+      <div class="segmented" data-key="alarm"></div>
+      <div class="hint" id="alarm-status"></div>
+    </div>
     <div class="error" id="error" role="alert"></div>
   </div>
 </main>
@@ -90,6 +100,7 @@ const LABELS = {
   view: { values: "Values", graph: "Graph" },
   refresh: { 1: "Every 1 s", 2: "Every 2 s", 5: "Every 5 s" },
   auto_sleep: { 0: "Off", 5: "5%", 10: "10%", 20: "20%", 30: "30%" },
+  alarm: { 0: "Off", 80: "80%", 90: "90%", 95: "95%" },
 };
 const METRICS = [
   { key: "cpu", name: "CPU", colour: "var(--cpu)" },
@@ -150,7 +161,9 @@ function drawPreview() {
   const svg = document.getElementById("preview");
   if (!state) return;
   const stats = state.stats;
-  const { page, view } = state.layout;
+  const { view } = state.layout;
+  // The alarm shows the overview in place of the sleep page, as the board does.
+  const page = state.alarm && state.layout.page === "sleep" ? "overview" : state.layout.page;
   const sleeping = page === "sleep" || state.auto_asleep || !state.connected || !Object.keys(stats).length;
   if (sleeping) {
     if (!showingSleep) svg.innerHTML = SLEEP;
@@ -211,6 +224,13 @@ function render() {
   document.getElementById("auto-status").textContent = !threshold ? ""
     : state.auto_asleep ? `Asleep: everything is below ${threshold}%. It wakes as soon as anything goes over.`
     : `Awake: it sleeps after everything stays below ${threshold}% for ${state.quiet_seconds / 60} min.`;
+  const limit = state.layout.alarm;
+  document.getElementById("alarm-label").textContent =
+    `Blink red when CPU, GPU or RAM stays over this for ${state.alarm_seconds} s,`
+    + ` or a temperature reaches ${state.hot_c} C`;
+  document.getElementById("alarm-status").textContent = !limit ? ""
+    : state.alarm ? "Alarm: the screen is blinking." : "";
+  document.getElementById("screen").classList.toggle("alarm", Boolean(state.alarm && state.connected));
   drawPreview();
 }
 
