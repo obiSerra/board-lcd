@@ -3,6 +3,8 @@
 //   S,<cpu %>,<cpu C>,<gpu %>,<gpu C>,<ram used MB>,<ram total MB>
 // and, from host.py's web page, a layout change:
 //   C,<page 0-4: overview cpu gpu ram sleep>,<graph 0/1>,<refresh 0-2: every 1, 2, 5 s>
+// and the web page's address, shown on the overview (empty: none), resent every 10 s:
+//   W,<address>
 // The sleep page (sleeping eyes) also shows whenever no data has arrived for a while.
 // Joystick (optional, Nano ESP32 only; leave it alone during startup):
 //   left/right = page, up/down = display refresh, press = graph, long press = overview
@@ -47,6 +49,8 @@ int centreX = 0, centreY = 0;
 bool stickArmed = true;
 bool buttonRaw = false, buttonDown = false, longDone = false;
 unsigned long buttonChanged = 0, pressedAt = 0;
+
+char webAddress[21] = "";  // longer addresses are cut off: they wouldn't fit
 
 char line[64];
 size_t lineLen = 0;
@@ -176,9 +180,10 @@ void paintStats() {
     for (int i = 0; i < 3; i++) {
       ring(percentOf(i), 118 - 14 * i, colourOf(i));
       uint16_t detailColour = detailOf(i, detail, sizeof(detail));
-      metric(nameOf(i), percentOf(i), detail, 72 + 35 * i, colourOf(i), detailColour);
+      metric(nameOf(i), percentOf(i), detail, 64 + 34 * i, colourOf(i), detailColour);
     }
-    drawFooter(185);
+    centred(webAddress, 166, 1, GREY);
+    drawFooter(186);
   } else {
     ring(percentOf(which), 118, colourOf(which));
     centred(nameOf(which), 55, 3, colourOf(which));
@@ -256,6 +261,14 @@ void drawSleep() {
 
 void handleLine() {
   int v[6], used = 0;
+  if (strncmp(line, "W,", 2) == 0) {
+    char address[sizeof(webAddress)];
+    strlcpy(address, line + 2, sizeof(address));
+    if (strcmp(address, webAddress) == 0) return;  // a repeat: nothing to redraw
+    strcpy(webAddress, address);
+    if (page == OVERVIEW && !graphView && !asleep() && !sleepShown) drawStats();
+    return;
+  }
   if (sscanf(line, "C,%d,%d,%d%n", &v[0], &v[1], &v[2], &used) == 3 && line[used] == '\0') {
     if (v[0] < 0 || v[0] >= PAGE_COUNT || v[1] < 0 || v[1] > 1 || v[2] < 0 || v[2] > 2) return;
     if (v[2] != refreshIndex) overlayUntil = millis() + 1500;

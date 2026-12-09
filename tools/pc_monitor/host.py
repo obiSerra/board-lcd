@@ -7,6 +7,8 @@ Also serves a web page on this PC for choosing the screen's layout.
 import argparse
 import json
 import os
+import socket
+import struct
 import subprocess
 import sys
 import termios
@@ -26,6 +28,9 @@ BOARDS = {
 }
 CPU_SENSORS = {"coretemp", "k10temp"}  # Intel, AMD
 RETRY_SECONDS = 3
+# Resend the web page's address this often: the board drops lines that arrive while
+# it restarts, e.g. right after an upload, and the port stays open meanwhile.
+ADDRESS_SECONDS = 10
 PAGE_FILE = Path(__file__).with_name("index.html")
 # Where the layout is saved; ./lcd sets LCD_STATE_DIR for both run and the boot service.
 STATE_DIR = Path(
@@ -40,6 +45,8 @@ REFRESH_SECONDS = (1, 2, 5)
 # percentage for QUIET_SECONDS; 0 turns it off.
 AUTO_SLEEP_PERCENT = (0, 5, 10, 20, 30)
 QUIET_SECONDS = 60
+# --web-host values that listen on every interface.
+ALL_INTERFACES = {"", "0.0.0.0", "::"}
 CHOICES = {
     "page": PAGES,
     "view": VIEWS,
@@ -73,6 +80,8 @@ class State:
         # When all metrics went below the auto-sleep threshold.
         self.quiet_since: float | None = None
         self.auto_asleep = False
+        # Where the web page listens, once it has started.
+        self.web: tuple[str, int] | None = None
         self.load()
 
     def load(self) -> None:
@@ -173,6 +182,24 @@ class State:
             )
             return self.version, f"C,{','.join(map(str, numbers))}\n"
 
+    def web_address(self) -> str:
+        """Describe where other devices can open the web page.
+
+        Returns:
+            "<address>:<port>", or "" if the page isn't running or this PC has
+            no network address.
+        """
+        with self.lock:
+            web = self.web
+        if web is None:
+            return ""
+        host, port = web
+        if host in ALL_INTERFACES:
+            host = lan_address()
+            if host is None:
+                return ""
+        return f"{host}:{port}"
+
     def snapshot(self) -> dict[str, object]:
         """Describe everything the web page shows.
 
@@ -228,6 +255,38 @@ def percentages(stats: dict[str, int]) -> tuple[int, int, int]:
         100 * stats["ram_used"] // total if total > 0 and stats["ram_used"] >= 0 else -1
     )
     return stats["cpu"], stats["gpu"], ram
+
+
+def lan_address() -> str | None:
+    """Find this PC's address on the local network.
+
+    Takes the default route with the lowest metric from the main routing table,
+    so a wired link wins over Wi-Fi, and a VPN that sends internet traffic through
+    its own interface doesn't hide the local address.
+
+    Returns:
+        The IPv4 address, or None if there is no default route.
+    """
+    routes = []
+    try:
+        with Path("/proc/net/route").open(encoding="ascii") as table:
+            next(table)  # header
+            for row in table:
+                fields = row.split()
+                # Destination 0 = default; flags 3 = up, via a gateway.
+                if fields[1] == "00000000" and int(fields[3], 16) & 3 == 3:
+                    routes.append((int(fields[6]), int(fields[2], 16)))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    if not routes:
+        return None
+    gateway = socket.inet_ntoa(struct.pack("=I", min(routes)[1]))  # native byte order
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect((gateway, 9))  # sends nothing: only picks the source address
+            return probe.getsockname()[0]
+        except OSError:
+            return None
 
 
 def cpu_times() -> tuple[int, int]:
@@ -418,12 +477,20 @@ def stream(link: serial.Serial, interval: float, state: State) -> None:
     """
     sampler = Sampler()
     sent_version = -1  # always send the layout first: the board may have restarted
+    sent_address = None  # and the web page's address
+    address_sent_at = 0.0
     next_sample = time.monotonic() + interval
     while True:
         version, control = state.control_line()
         if version != sent_version:
             link.write(control.encode("ascii"))
             sent_version = version
+        address = state.web_address()  # may change, e.g. on a new DHCP lease
+        now = time.monotonic()
+        if address != sent_address or now - address_sent_at >= ADDRESS_SECONDS:
+            link.write(f"W,{address}\n".encode("ascii", errors="replace"))
+            sent_address = address
+            address_sent_at = now
         remaining = next_sample - time.monotonic()
         if remaining > 0:
             state.changed.wait(remaining)
@@ -540,7 +607,8 @@ def make_handler(state: State) -> type[BaseHTTPRequestHandler]:
 def start_web(host: str, port: int, state: State) -> None:
     """Serve the layout page in a background thread.
 
-    If the port is taken, log it and carry on without the page.
+    If the port is taken, log it and carry on without the page. Once it runs,
+    state.web says where.
 
     Args:
         host: Address to listen on.
@@ -558,6 +626,8 @@ def start_web(host: str, port: int, state: State) -> None:
         return
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    with state.lock:
+        state.web = (host, port)
     print(f"Layout page: http://{host}:{port}/", flush=True)
 
 

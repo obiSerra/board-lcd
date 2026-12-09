@@ -73,6 +73,8 @@ pass `--web-port`; to reach the page from other devices on your network, pass
 `--web-host 0.0.0.0` (anyone on the network can then change the layout), e.g.
 `./lcd enable pc_monitor --web-host 0.0.0.0`, and allow the port through the firewall:
 `sudo ufw allow from 192.168.0.0/16 to any port 8080 proto tcp`.
+The overview page shows the page's address at the bottom (with `0.0.0.0`, this PC's
+address on the local network).
 
 The page also has a sleep page (sleeping cat eyes), which the screen shows by itself
 while no stats arrive. With auto-sleep on, the screen also sleeps once CPU, GPU and
