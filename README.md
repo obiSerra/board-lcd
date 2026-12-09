@@ -87,6 +87,12 @@ or GPU temperature reaches 85 C. It stops as soon as everything is back under. D
 an alarm the values refresh with each blink, and the sleep page gives way to the
 overview. Choose Off on the page to turn it off.
 
+To change the page's browser-tab title, or to add a name to its heading
+("PC Monitor layout - Desktop"), copy `tools/pc_monitor/.env.sample` to
+`tools/pc_monitor/.env`, edit it, and restart the PC program
+(`sudo systemctl restart lcd-pc_monitor` if enabled). `.env` is not committed, so
+each computer can have its own.
+
 Your choices are saved in `~/.local/state/arduino-lcd/pc_monitor.json` and come back
 when the PC program restarts. Delete that file to go back to the defaults.
 

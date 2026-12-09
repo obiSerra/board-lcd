@@ -5,6 +5,7 @@ Also serves a web page on this PC for choosing the screen's layout.
 """
 
 import argparse
+import html
 import json
 import os
 import socket
@@ -32,6 +33,9 @@ RETRY_SECONDS = 3
 # arrive while it restarts, e.g. right after an upload, and the port stays open meanwhile.
 RESEND_SECONDS = 10
 PAGE_FILE = Path(__file__).with_name("index.html")
+# Page title and name; see .env.sample. Variables set in the environment win.
+ENV_FILE = Path(__file__).with_name(".env")
+PAGE_HEADING = "PC Monitor layout"
 # Where the layout is saved; ./lcd sets LCD_STATE_DIR for both run and the boot service.
 STATE_DIR = Path(
     os.environ.get("LCD_STATE_DIR", Path.home() / ".local/state/arduino-lcd")
@@ -563,6 +567,46 @@ def serve(port: str | None, interval: float, state: State) -> None:
         time.sleep(RETRY_SECONDS)
 
 
+def read_env_file(path: Path) -> dict[str, str]:
+    """Read KEY=VALUE lines, skipping blank lines and # comments.
+
+    Args:
+        path: The file; a missing file gives no values.
+
+    Returns:
+        The values, with matching surrounding quotes removed.
+    """
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        return {}
+    values = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def page_texts() -> dict[str, str]:
+    """Work out the page's title and heading from .env and the environment.
+
+    Returns:
+        HTML-escaped text for the page's {{title}} and {{heading}} placeholders.
+    """
+    settings = {**read_env_file(ENV_FILE), **os.environ}
+    title = settings.get("PAGE_TITLE", "").strip() or PAGE_HEADING
+    name = settings.get("PAGE_NAME", "").strip()
+    heading = f"{PAGE_HEADING} - {name}" if name else PAGE_HEADING
+    return {"title": html.escape(title), "heading": html.escape(heading)}
+
+
 def make_handler(state: State) -> type[BaseHTTPRequestHandler]:
     """Build the web page's request handler.
 
@@ -572,6 +616,14 @@ def make_handler(state: State) -> type[BaseHTTPRequestHandler]:
     Returns:
         A handler class for ThreadingHTTPServer.
     """
+    texts = page_texts()
+
+    def page() -> bytes:
+        """Return the page with its title and heading filled in."""
+        content = PAGE_FILE.read_text()
+        for key, value in texts.items():
+            content = content.replace("{{" + key + "}}", value)
+        return content.encode()
 
     class Handler(BaseHTTPRequestHandler):
         """Serves the page, GET /api/state and POST /api/layout."""
@@ -579,7 +631,7 @@ def make_handler(state: State) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             """Send the page or the current state."""
             if self.path == "/":
-                self.reply(HTTPStatus.OK, PAGE_FILE.read_bytes(), "text/html")
+                self.reply(HTTPStatus.OK, page(), "text/html")
             elif self.path == "/api/state":
                 self.reply_json(HTTPStatus.OK, state.snapshot())
             else:
